@@ -62,15 +62,23 @@ def delete_pin(db, pin_id: int) -> bool:
 
 def _publish_now(db, pin: Pin, token: str | None) -> bool:
     from pinterest_automation.processors.uploader import publish_pin
+    from pinterest_automation.utils.publish_lock import publish_lock
 
-    if pin.status != "scheduled":
-        pin.status = "scheduled"
-        db.commit()
-    return publish_pin(db, pin, token=token)
+    # Same lock as run-once/daemon, so a manual retry cannot race run_due and
+    # post the pin twice. Raises LockBusy while another run is publishing.
+    with publish_lock():
+        if pin.status != "scheduled":
+            pin.status = "scheduled"
+            db.commit()
+        return publish_pin(db, pin, token=token)
 
 
 def retry_pin(db, pin_id: int, token: str | None = None) -> Pin | None:
-    """Re-attempt the phase the pin is stuck on; if it still fails, reset it.
+    """Re-attempt the phase the pin is stuck on.
+
+    If the attempt raises, the pin keeps its metadata (title, description,
+    tags, board, schedule), including any hand edits, and the error is
+    recorded in error_message. Use reset_pin to wipe a pin deliberately.
 
     Phase mapping:
       - ready                         -> assign a publish slot (schedule)
@@ -99,9 +107,16 @@ def retry_pin(db, pin_id: int, token: str | None = None) -> Pin | None:
             pin.error_message = None
             db.commit()
         return pin
-    except Exception as e:  # noqa: BLE001 - retry failed -> reset the whole process
-        log.error("retry failed for pin %s, resetting: %s", pin_id, str(e)[:200])
-        return reset_pin(db, pin_id)
+    except Exception as e:  # noqa: BLE001 - record the failure, keep the pin's data
+        log.error("retry failed for pin %s: %s", pin_id, str(e)[:200])
+        db.rollback()
+        pin = db.get(Pin, pin_id)
+        if pin is None:
+            return None
+        pin.error_message = f"retry failed: {str(e)[:480]}"
+        db.commit()
+        db.refresh(pin)
+        return pin
 
 
 def bulk_action(db, action: str, ids: list[int] | None = None,

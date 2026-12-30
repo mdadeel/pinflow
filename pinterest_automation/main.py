@@ -1,6 +1,4 @@
 import argparse
-import contextlib
-import fcntl
 import importlib
 import logging
 import os
@@ -18,16 +16,14 @@ from pinterest_automation.processors.image_watcher import scan_folder
 from pinterest_automation.processors.uploader import publish_pin
 from pinterest_automation.services.analyzer import analyze_pending
 from pinterest_automation.services.scheduler import assign_schedule_times, run_due
+from pinterest_automation.utils.publish_lock import LockBusy
+from pinterest_automation.utils.publish_lock import publish_lock as _publish_lock
 
 log = logging.getLogger(__name__)
 
 
 # Exit code for a command whose code is not committed in this build.
 EXIT_UNAVAILABLE = 3
-
-
-class LockBusy(Exception):
-    """Raised when another process already holds the publish lock."""
 
 
 class FeatureUnavailable(RuntimeError):
@@ -79,22 +75,6 @@ def scan_available() -> bool:
     except FeatureUnavailable:
         return False
     return True
-
-
-@contextlib.contextmanager
-def _publish_lock():
-    # lock file lives next to the logs; default log_dir == pinterest_automation/logs
-    lock_path = Path(settings.log_dir) / "publish.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("w")
-    try:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise LockBusy("another run is publishing")
-        yield
-    finally:
-        fh.close()
 
 
 def cmd_scan() -> None:

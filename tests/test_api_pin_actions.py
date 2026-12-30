@@ -70,7 +70,7 @@ def test_reset_missing_pin_404(env):
     assert c.post("/api/pins/999999/reset").status_code == 404
 
 
-def test_retry_publish_failure_resets(env, monkeypatch):
+def test_retry_publish_failure_keeps_edited_metadata(env, monkeypatch):
     import pinterest_automation.services.pin_actions as pa
 
     def fake_publish(*args):
@@ -78,10 +78,41 @@ def test_retry_publish_failure_resets(env, monkeypatch):
 
     monkeypatch.setattr(pa, "_publish_now", fake_publish)
     f, c = env
-    pid = _add_pin(f, image_hash="h1", status="scheduled")
+    when = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    pid = _add_pin(f, image_hash="h1", status="scheduled", title="Hand edited",
+                   description="Mine", tags=json.dumps(["x"]), board_name="B",
+                   scheduled_time=when)
     r = c.post(f"/api/pins/{pid}/retry")
     assert r.status_code == 200
-    assert c.get(f"/api/pins/{pid}").json()["status"] == "pending"
+    body = c.get(f"/api/pins/{pid}").json()
+    assert body["status"] == "scheduled"
+    assert body["title"] == "Hand edited"
+    assert body["description"] == "Mine"
+    assert body["board_name"] == "B"
+    assert body["scheduled_time"] is not None
+    from pinterest_automation.database.models import Pin
+    with f() as s:
+        assert "publish boom" in s.get(Pin, pid).error_message
+
+
+def test_retry_publish_now_respects_publish_lock(env, monkeypatch, tmp_path):
+    from pinterest_automation.config.settings import settings
+    from pinterest_automation.processors import uploader
+    from pinterest_automation.utils.publish_lock import publish_lock
+
+    monkeypatch.setattr(settings, "log_dir", tmp_path / "logs")
+    calls = []
+    monkeypatch.setattr(uploader, "publish_pin", lambda *a, **k: calls.append(1) or True)
+    f, c = env
+    pid = _add_pin(f, image_hash="h1", status="scheduled", title="T")
+    with publish_lock():
+        r = c.post(f"/api/pins/{pid}/retry")
+    assert r.status_code == 200
+    assert calls == []                                    # did not publish while locked
+    from pinterest_automation.database.models import Pin
+    with f() as s:
+        pin = s.get(Pin, pid)
+        assert pin.title == "T" and "another run is publishing" in pin.error_message
 
 
 def test_retry_ready_schedules(env, monkeypatch):
