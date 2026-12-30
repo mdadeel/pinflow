@@ -2,7 +2,7 @@ import logging
 import math
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 
 from pinterest_automation.api.pinterest import get_boards
 from pinterest_automation.config.settings import Settings, settings
@@ -22,12 +22,29 @@ def _aware_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
+def _published_on(day: date):
+    """SQL filter: pins published on ``day`` (UTC), by their publish time."""
+    return and_(Pin.status == "published",
+                func.strftime("%Y-%m-%d",
+                              func.coalesce(Pin.published_time, Pin.scheduled_time)) ==
+                day.strftime("%Y-%m-%d"))
+
+
 def _slot_taken_count(db, day: date, cfg: Settings) -> int:
+    """Posts that count against ``day``'s POSTS_PER_DAY: pins still scheduled
+    for that day plus pins already published that day. Counting only
+    "scheduled" freed a slot each time a pin went out, so a day could take
+    more than the configured cap."""
+    day_s = day.strftime("%Y-%m-%d")
     return (db.query(func.count(Pin.id))
-              .filter(Pin.status == "scheduled",
-                      func.strftime("%Y-%m-%d", Pin.scheduled_time) ==
-                      day.strftime("%Y-%m-%d"))
+              .filter(or_(and_(Pin.status == "scheduled",
+                               func.strftime("%Y-%m-%d", Pin.scheduled_time) == day_s),
+                          _published_on(day)))
               .scalar())
+
+
+def published_count_on(db, day: date) -> int:
+    return db.query(func.count(Pin.id)).filter(_published_on(day)).scalar() or 0
 
 
 def _hour_slots_count(db, base: date, hour: int) -> int:
@@ -102,7 +119,12 @@ def due_pins(db, now: datetime | None = None) -> list[Pin]:
 
 def run_due(db, now: datetime | None = None, max_posts: int | None = None,
             token: str | None = None) -> tuple[int, int]:
-    due = due_pins(db, now=now)[:max_posts if max_posts is not None else settings.posts_per_day]
+    if max_posts is None:
+        # never exceed POSTS_PER_DAY for the current UTC day, however many
+        # times run-once / the API is triggered
+        today = _aware_utc(now or utcnow()).date()
+        max_posts = max(0, settings.posts_per_day - published_count_on(db, today))
+    due = due_pins(db, now=now)[:max_posts]
     if not due:
         return 0, 0
     try:

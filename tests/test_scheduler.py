@@ -188,3 +188,55 @@ def test_run_due_boards_failure_backs_off_without_retry_count(db, monkeypatch):
             assert p.retry_count == 0                         # budget untouched
             assert now < p.scheduled_time <= now + timedelta(minutes=16)  # ~15min backoff
             assert "boards" in (p.error_message or "")
+
+
+def test_assign_counts_published_pins_against_daily_cap(db):
+    """A pin published today still uses one of today's POSTS_PER_DAY slots."""
+    from pinterest_automation.config.settings import Settings
+    from pinterest_automation.database.models import Pin
+    from pinterest_automation.services.scheduler import assign_schedule_times
+    cfg = Settings(_env_file=None, post_hours=[8, 20], posts_per_day=1)
+    ids = _ready_pins(db, 1)
+    with db() as s:
+        s.add(Pin(image_path="/pub.png", image_hash="hpub", status="published",
+                  title="T", board_name="Anime Board",
+                  scheduled_time=datetime(2026, 1, 10, 8, 0),
+                  published_time=datetime(2026, 1, 10, 8, 1)))
+        s.commit()
+        n = assign_schedule_times(s, ids, cfg=cfg,
+                                  now=datetime(2026, 1, 10, 9, 0, tzinfo=timezone.utc))
+        assert n == 1
+        # 20:00 today is free by the clock, but today's single post is used
+        assert s.get(Pin, ids[0]).scheduled_time.date() == datetime(2026, 1, 11).date()
+
+
+def test_run_due_stops_at_daily_cap(db, monkeypatch):
+    from pinterest_automation.database.models import Pin
+    import pinterest_automation.services.scheduler as sched_mod
+
+    published = []
+
+    def fake_pub(db_, pin, token=None, boards=None):
+        pin.status = "published"
+        pin.published_time = datetime(2026, 1, 10, 8, 30, tzinfo=timezone.utc)
+        db_.commit()
+        published.append(pin.id)
+        return True
+
+    monkeypatch.setattr(sched_mod, "publish_pin", fake_pub)
+    monkeypatch.setattr(sched_mod, "get_boards", lambda token=None: [])
+    monkeypatch.setattr(sched_mod.settings, "posts_per_day", 2)
+    ids = _ready_pins(db, 3)
+    with db() as s:
+        s.add(Pin(image_path="/pub.png", image_hash="hpub", status="published",
+                  title="T", board_name="B",
+                  published_time=datetime(2026, 1, 10, 7, 0)))
+        for pid in ids:
+            p = s.get(Pin, pid)
+            p.status = "scheduled"
+            p.scheduled_time = datetime(2026, 1, 10, 7, 0)
+        s.commit()
+        now = datetime(2026, 1, 10, 9, 0, tzinfo=timezone.utc)
+        assert sched_mod.run_due(s, now=now) == (1, 0)     # 1 already out today, cap 2
+        assert sched_mod.run_due(s, now=now) == (0, 0)     # second trigger posts nothing
+        assert len(published) == 1
