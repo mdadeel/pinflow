@@ -93,3 +93,70 @@ def test_network_error_retries(monkeypatch):
     monkeypatch.setattr(hr.httpx, "request", flaky)
     monkeypatch.setattr(hr.time, "sleep", lambda s: None)
     assert hr.request_with_retry("GET", "https://x.test").status_code == 200
+
+
+def test_retry_after_is_capped(monkeypatch):
+    import pinterest_automation.utils.http_retry as hr
+    sleeps = []
+    monkeypatch.setattr(hr.httpx, "request",
+                        lambda m, u, **k: httpx.Response(429, headers={"retry-after": "86400"},
+                                                         request=httpx.Request("GET", u)))
+    monkeypatch.setattr(hr.time, "sleep", sleeps.append)
+    with pytest.raises(hr.HTTPTooManyRetries):
+        hr.request_with_retry("GET", "https://x.test")
+    assert sleeps and max(sleeps) <= hr.MAX_RETRY_AFTER_SECONDS
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_non_idempotent_does_not_retry_5xx(monkeypatch, status):
+    import pinterest_automation.utils.http_retry as hr
+    calls = []
+
+    def fake(method, url, **kw):
+        calls.append(1)
+        return httpx.Response(status, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(hr.httpx, "request", fake)
+    monkeypatch.setattr(hr.time, "sleep", lambda s: None)
+    with pytest.raises(httpx.HTTPStatusError):
+        hr.request_with_retry("POST", "https://x.test", idempotent=False)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout("t"), httpx.RemoteProtocolError("dropped"),
+                                 httpx.ReadError("reset")])
+def test_non_idempotent_does_not_retry_after_request_was_sent(monkeypatch, exc):
+    import pinterest_automation.utils.http_retry as hr
+    calls = []
+
+    def fake(method, url, **kw):
+        calls.append(1)
+        raise exc
+
+    monkeypatch.setattr(hr.httpx, "request", fake)
+    monkeypatch.setattr(hr.time, "sleep", lambda s: None)
+    with pytest.raises(type(exc)):
+        hr.request_with_retry("POST", "https://x.test", idempotent=False)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("first", ["429", "connect", "connect-timeout"])
+def test_non_idempotent_retries_when_nothing_was_created(monkeypatch, first):
+    import pinterest_automation.utils.http_retry as hr
+    calls = []
+
+    def fake(method, url, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            if first == "429":
+                return httpx.Response(429, headers={"retry-after": "0"},
+                                      request=httpx.Request("POST", url))
+            if first == "connect":
+                raise httpx.ConnectError("refused")
+            raise httpx.ConnectTimeout("no connection")
+        return httpx.Response(201, json={"id": "1"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(hr.httpx, "request", fake)
+    monkeypatch.setattr(hr.time, "sleep", lambda s: None)
+    assert hr.request_with_retry("POST", "https://x.test", idempotent=False).status_code == 201
+    assert len(calls) == 2
