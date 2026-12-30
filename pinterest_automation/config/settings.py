@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     reports_dir: Path = Path("pinterest_automation/logs/reports")
     db_url: str = "sqlite:///pinterest_automation/data.db"
 
+    # Address `serve` binds to (env HOST / PORT). Loopback by default; set
+    # HOST=0.0.0.0 only behind a firewall and with API_KEY set.
+    host: str = "127.0.0.1"
+    port: int = 8000
+
     allowed_origins: Annotated[list[str], NoDecode] = ["http://localhost:3000"]
     ws_secret: str = ""
     api_key: str = ""

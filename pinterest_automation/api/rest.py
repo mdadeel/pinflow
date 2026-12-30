@@ -459,6 +459,11 @@ class BulkAction(BaseModel):
 
 @router.post("/pins/bulk")
 def bulk_action(body: BulkAction):
+    # An omitted or empty `ids` used to mean "every pin", so one request could
+    # delete the whole library. Callers must now name the pins.
+    if not body.ids:
+        raise HTTPException(status_code=400,
+                            detail="`ids` must be a non-empty list of pin ids")
     token = settings.pinterest_access_token or None
     with dbmod.get_session_factory()() as db:
         result = pin_actions.bulk_action(db, body.action, body.ids, token=token)

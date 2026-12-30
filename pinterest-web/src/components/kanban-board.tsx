@@ -191,12 +191,16 @@ export function KanbanBoard() {
   const [busyBulk, setBusyBulk] = useState(false)
 
   async function handleBulk(action: BulkAction) {
-    const noun = action === "delete" ? "DELETE ALL pins" : `${action} ALL pins`
+    // The API requires explicit ids, so "all" means every pin loaded on this board.
+    const ids = useQueueStore.getState().pins.map((p) => p.id)
+    if (ids.length === 0) return
+    const noun =
+      action === "delete" ? `DELETE ALL ${ids.length} pins` : `${action} ALL ${ids.length} pins`
     if (!confirm(`Are you sure you want to ${noun}?`)) return
     setBusyBulk(true)
     clearError()
     try {
-      await bulkAction(action)
+      await bulkAction(action, ids)
       await loadAll()
     } catch (err) {
       setError(

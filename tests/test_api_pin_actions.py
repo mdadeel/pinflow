@@ -104,14 +104,25 @@ def test_retry_ready_schedules(env, monkeypatch):
     assert c.get(f"/api/pins/{pid}").json()["status"] == "scheduled"
 
 
-def test_bulk_reset_all(env):
+def test_bulk_reset_listed_ids(env):
     f, c = env
-    _add_pin(f, image_hash="a", status="scheduled", title="T1")
-    _add_pin(f, image_hash="b", status="scheduled", title="T2")
-    r = c.post("/api/pins/bulk", json={"action": "reset"})
+    a = _add_pin(f, image_hash="a", status="scheduled", title="T1")
+    b = _add_pin(f, image_hash="b", status="scheduled", title="T2")
+    r = c.post("/api/pins/bulk", json={"action": "reset", "ids": [a, b]})
     assert r.status_code == 200
     assert r.json()["processed"] == 2
     assert all(p["status"] == "pending" for p in c.get("/api/pins").json()["items"])
+
+
+@pytest.mark.parametrize("body", [{"action": "delete"},
+                                  {"action": "delete", "ids": None},
+                                  {"action": "delete", "ids": []}])
+def test_bulk_without_ids_is_rejected_and_deletes_nothing(env, body):
+    f, c = env
+    p1 = _add_pin(f, image_hash="a")
+    r = c.post("/api/pins/bulk", json=body)
+    assert r.status_code == 400
+    assert c.get(f"/api/pins/{p1}").status_code == 200
 
 
 def test_bulk_delete_specific_ids(env):

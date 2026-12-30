@@ -269,6 +269,16 @@ def cmd_report(kind: str) -> int:
     return 0
 
 
+def _is_loopback(host: str) -> bool:
+    import ipaddress
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def cmd_serve() -> None:
     import uvicorn
 
@@ -283,8 +293,10 @@ def cmd_serve() -> None:
     sched.start()
     if gemini_sidecar is not None:
         gemini_sidecar.start()
-    host = os.environ.get("HOST", "0.0.0.0")
-    port = int(os.environ.get("PORT", "8000"))
+    host, port = settings.host, settings.port
+    if not _is_loopback(host) and not settings.api_key:
+        log.warning("serving on %s without API_KEY: anyone who can reach this "
+                    "address can read, delete and publish pins", host)
     try:
         uvicorn.run("pinterest_automation.dashboard.app:app", host=host, port=port)
     finally:

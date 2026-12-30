@@ -133,3 +133,36 @@ def test_api_pipeline_run_returns_501(db):
     r = TestClient(app).post("/api/pipeline/run")
     assert r.status_code == 501
     assert "not available in this build" in r.json()["detail"]
+
+
+def test_serve_binds_loopback_by_default(db, monkeypatch):
+    import uvicorn
+
+    from pinterest_automation.config.settings import Settings
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port: seen.update(host=host, port=port))
+    monkeypatch.setattr(main.settings, "host", Settings.model_fields["host"].default)
+    monkeypatch.setattr(main.settings, "port", Settings.model_fields["port"].default)
+    main.run(["serve"])
+    assert seen == {"host": "127.0.0.1", "port": 8000}
+
+
+def test_serve_host_is_configurable_and_warns_without_key(db, monkeypatch, caplog):
+    import uvicorn
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port: seen.update(host=host, port=port))
+    monkeypatch.setattr(main.settings, "host", "0.0.0.0")
+    monkeypatch.setattr(main.settings, "port", 9001)
+    monkeypatch.setattr(main.settings, "api_key", "")
+    with caplog.at_level(logging.WARNING):
+        main.run(["serve"])
+    assert seen == {"host": "0.0.0.0", "port": 9001}
+    assert "without API_KEY" in caplog.text
+
+
+def test_settings_read_host_from_env(monkeypatch):
+    from pinterest_automation.config.settings import Settings
+    monkeypatch.setenv("HOST", "0.0.0.0")
+    monkeypatch.setenv("PORT", "8123")
+    s = Settings(_env_file=None)
+    assert (s.host, s.port) == ("0.0.0.0", 8123)

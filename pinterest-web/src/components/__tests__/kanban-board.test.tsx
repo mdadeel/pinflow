@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest"
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react"
 import { KanbanBoard } from "@/components/kanban-board"
-import { fetchPins, movePin, ApiError, type Pin } from "@/lib/api"
+import { fetchPins, movePin, bulkAction, ApiError, type Pin } from "@/lib/api"
 
 const { pushMock } = vi.hoisted(() => ({ pushMock: vi.fn() }))
 
@@ -15,11 +15,13 @@ vi.mock("@/lib/api", async (importOriginal) => {
     ...actual,
     fetchPins: vi.fn(),
     movePin: vi.fn(),
+    bulkAction: vi.fn(),
   }
 })
 
 const mockedFetch = vi.mocked(fetchPins)
 const mockedMove = vi.mocked(movePin)
+const mockedBulk = vi.mocked(bulkAction)
 
 function makePin(id: number, status: Pin["status"], filename = `pin-${id}.png`): Pin {
   return {
@@ -67,6 +69,7 @@ describe("KanbanBoard", () => {
   beforeEach(() => {
     mockedFetch.mockReset()
     mockedMove.mockReset()
+    mockedBulk.mockReset()
     pushMock.mockReset()
     mockedFetch.mockImplementation(async (params) => {
       const items = allPins.filter((p) => p.status === params?.status)
@@ -129,5 +132,21 @@ describe("KanbanBoard", () => {
     fireEvent.click(editBtn)
 
     expect(pushMock).toHaveBeenCalledWith(`/pin/${allPins[0].id}`)
+  })
+
+  it("sends the loaded pin ids with a bulk action", async () => {
+    mockedBulk.mockResolvedValue({ action: "delete", processed: 5, requested: 5 })
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true)
+
+    render(<KanbanBoard />)
+    await waitFor(() => expect(screen.getByTestId(`card-${allPins[4].id}`)).toBeDefined())
+
+    fireEvent.click(screen.getByRole("button", { name: /delete all/i }))
+
+    await waitFor(() => expect(mockedBulk).toHaveBeenCalled())
+    const [action, ids] = mockedBulk.mock.calls[0]
+    expect(action).toBe("delete")
+    expect([...(ids ?? [])].sort()).toEqual(allPins.map((p) => p.id).sort())
+    confirmSpy.mockRestore()
   })
 })
