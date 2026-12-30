@@ -70,7 +70,7 @@ def test_reset_missing_pin_404(env):
     assert c.post("/api/pins/999999/reset").status_code == 404
 
 
-def test_retry_publish_failure_resets(env, monkeypatch):
+def test_retry_publish_failure_keeps_edited_metadata(env, monkeypatch):
     import pinterest_automation.services.pin_actions as pa
 
     def fake_publish(*args):
@@ -78,10 +78,41 @@ def test_retry_publish_failure_resets(env, monkeypatch):
 
     monkeypatch.setattr(pa, "_publish_now", fake_publish)
     f, c = env
-    pid = _add_pin(f, image_hash="h1", status="scheduled")
+    when = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    pid = _add_pin(f, image_hash="h1", status="scheduled", title="Hand edited",
+                   description="Mine", tags=json.dumps(["x"]), board_name="B",
+                   scheduled_time=when)
     r = c.post(f"/api/pins/{pid}/retry")
     assert r.status_code == 200
-    assert c.get(f"/api/pins/{pid}").json()["status"] == "pending"
+    body = c.get(f"/api/pins/{pid}").json()
+    assert body["status"] == "scheduled"
+    assert body["title"] == "Hand edited"
+    assert body["description"] == "Mine"
+    assert body["board_name"] == "B"
+    assert body["scheduled_time"] is not None
+    from pinterest_automation.database.models import Pin
+    with f() as s:
+        assert "publish boom" in s.get(Pin, pid).error_message
+
+
+def test_retry_publish_now_respects_publish_lock(env, monkeypatch, tmp_path):
+    from pinterest_automation.config.settings import settings
+    from pinterest_automation.processors import uploader
+    from pinterest_automation.utils.publish_lock import publish_lock
+
+    monkeypatch.setattr(settings, "log_dir", tmp_path / "logs")
+    calls = []
+    monkeypatch.setattr(uploader, "publish_pin", lambda *a, **k: calls.append(1) or True)
+    f, c = env
+    pid = _add_pin(f, image_hash="h1", status="scheduled", title="T")
+    with publish_lock():
+        r = c.post(f"/api/pins/{pid}/retry")
+    assert r.status_code == 200
+    assert calls == []                                    # did not publish while locked
+    from pinterest_automation.database.models import Pin
+    with f() as s:
+        pin = s.get(Pin, pid)
+        assert pin.title == "T" and "another run is publishing" in pin.error_message
 
 
 def test_retry_ready_schedules(env, monkeypatch):
@@ -104,14 +135,25 @@ def test_retry_ready_schedules(env, monkeypatch):
     assert c.get(f"/api/pins/{pid}").json()["status"] == "scheduled"
 
 
-def test_bulk_reset_all(env):
+def test_bulk_reset_listed_ids(env):
     f, c = env
-    _add_pin(f, image_hash="a", status="scheduled", title="T1")
-    _add_pin(f, image_hash="b", status="scheduled", title="T2")
-    r = c.post("/api/pins/bulk", json={"action": "reset"})
+    a = _add_pin(f, image_hash="a", status="scheduled", title="T1")
+    b = _add_pin(f, image_hash="b", status="scheduled", title="T2")
+    r = c.post("/api/pins/bulk", json={"action": "reset", "ids": [a, b]})
     assert r.status_code == 200
     assert r.json()["processed"] == 2
     assert all(p["status"] == "pending" for p in c.get("/api/pins").json()["items"])
+
+
+@pytest.mark.parametrize("body", [{"action": "delete"},
+                                  {"action": "delete", "ids": None},
+                                  {"action": "delete", "ids": []}])
+def test_bulk_without_ids_is_rejected_and_deletes_nothing(env, body):
+    f, c = env
+    p1 = _add_pin(f, image_hash="a")
+    r = c.post("/api/pins/bulk", json=body)
+    assert r.status_code == 400
+    assert c.get(f"/api/pins/{p1}").status_code == 200
 
 
 def test_bulk_delete_specific_ids(env):

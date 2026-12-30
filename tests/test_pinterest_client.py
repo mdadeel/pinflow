@@ -55,6 +55,7 @@ def test_create_pin_payload(monkeypatch, tmp_path):
     assert ms["source_type"] == "image_base64" and ms["content_type"] == "image/png"
     assert base64.b64decode(ms["data"]) == b"\x89PNG-data"
     assert captured["kw"]["headers"]["Authorization"] == "Bearer tok"
+    assert captured["kw"]["idempotent"] is False   # never blind-retry a create
 
 
 def test_create_pin_link_omitted_when_none(monkeypatch, tmp_path):
@@ -132,3 +133,35 @@ def test_analytics_flattens_and_defaults(monkeypatch):
     assert totals == {"impressions": 100, "clicks": 0, "saves": 5, "outbound_clicks": 0}
     assert "/pins/pin123/analytics" in captured["url"]
     assert captured["params"]["metric_types"] == "IMPRESSIONS,CLICKS,SAVES,OUTBOUND_CLICKS"
+
+
+@pytest.mark.parametrize("err", ["503", "read-timeout"])
+def test_create_pin_ambiguous_failure_is_outcome_unknown(monkeypatch, tmp_path, err):
+    from pinterest_automation.api import pinterest as pt
+
+    def fake_req(method, url, **kw):
+        if err == "503":
+            resp = httpx.Response(503, request=httpx.Request(method, url))
+            raise httpx.HTTPStatusError("503", request=resp.request, response=resp)
+        raise httpx.ReadTimeout("slow")
+
+    monkeypatch.setattr(pt, "request_with_retry", fake_req)
+    img = tmp_path / "w.png"
+    img.write_bytes(b"x")
+    with pytest.raises(pt.PinCreateOutcomeUnknown):
+        pt.create_pin("b1", "T", "D", img, token="tok")
+
+
+def test_create_pin_client_error_is_plain_pinterest_error(monkeypatch, tmp_path):
+    from pinterest_automation.api import pinterest as pt
+
+    def fake_req(method, url, **kw):
+        resp = httpx.Response(400, text="bad", request=httpx.Request(method, url))
+        raise httpx.HTTPStatusError("400", request=resp.request, response=resp)
+
+    monkeypatch.setattr(pt, "request_with_retry", fake_req)
+    img = tmp_path / "w.png"
+    img.write_bytes(b"x")
+    with pytest.raises(pt.PinterestError) as exc:
+        pt.create_pin("b1", "T", "D", img, token="tok")
+    assert not isinstance(exc.value, pt.PinCreateOutcomeUnknown)

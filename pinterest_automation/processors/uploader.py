@@ -1,7 +1,7 @@
 import logging
 from pathlib import Path
 
-from pinterest_automation.api.pinterest import PinterestError, create_pin, get_boards
+from pinterest_automation.api.pinterest import PinCreateOutcomeUnknown, create_pin, get_boards
 from pinterest_automation.config.settings import settings
 from pinterest_automation.database.db import utcnow
 from pinterest_automation.database.models import Pin
@@ -36,8 +36,21 @@ def publish_pin(db, pin: Pin, token: str | None = None,
         res = create_pin(board_id, pin.title, pin.description or "",
                          Path(pin.image_path), token=token)
         if not res.get("id"):
-            # 2xx without an id is still a failed create -> same retry path
-            raise ValueError("create_pin returned no id")
+            # a 2xx means Pinterest accepted the request, so a retry could
+            # duplicate it even though no id came back
+            raise PinCreateOutcomeUnknown(
+                "Pinterest accepted the create but returned no pin id; not "
+                "retrying automatically to avoid a duplicate. Check the board, "
+                "then retry manually.")
+    except PinCreateOutcomeUnknown as e:
+        # Do not leave it "scheduled": run_due would post it again.
+        pin.retry_count += 1
+        pin.status = "failed"
+        pin.error_message = str(e)[:500]
+        events.publish("publish.failed", pin_id=pin.id, error=str(e)[:200])
+        db.commit()
+        log.error("pin %s create outcome unknown, marked failed: %s", pin.id, str(e)[:200])
+        return False
     except Exception as e:  # noqa: BLE001 - keep status; scheduler retries with backoff
         pin.retry_count += 1
         pin.error_message = str(e)[:500]

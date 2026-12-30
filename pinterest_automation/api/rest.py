@@ -17,7 +17,7 @@ from pinterest_automation.services import analyzer
 from pinterest_automation.services import scheduler
 from pinterest_automation.services import pin_actions
 from pinterest_automation.services.events import publish
-from pinterest_automation.main import run_pipeline_once
+from pinterest_automation.main import FeatureUnavailable, run_pipeline_once
 from pinterest_automation.utils.media_types import EXTENSIONS, image_dimensions
 from pinterest_automation.api.ratelimit import limiter, UPLOAD_LIMIT, PIPELINE_LIMIT, READ_LIMIT, WRITE_LIMIT
 
@@ -239,8 +239,15 @@ async def upload_images(request: Request, files: list[UploadFile] = File(...)):
 @router.post("/pipeline/run")
 @limiter.limit(PIPELINE_LIMIT)
 def run_pipeline(request: Request) -> dict:
-    """Run one full cycle now (scan -> analyze -> schedule -> publish due)."""
-    return run_pipeline_once()
+    """Run one full cycle now (scan -> analyze -> schedule -> publish due).
+
+    Responds 501 when the scan step is not available in this build, before
+    any analysis or publishing happens.
+    """
+    try:
+        return run_pipeline_once()
+    except FeatureUnavailable as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
 
 
 PIN_STATUSES = Literal["pending", "ready", "scheduled", "published", "failed"]
@@ -321,7 +328,7 @@ def find_duplicates(pin_id: int):
         if not target:
             return []
         others = db.query(Pin).filter(Pin.id != pin_id,
-                                      Pin.image_hash != None,
+                                      Pin.image_hash.isnot(None),
                                       Pin.image_hash != "").all()
         max_bits = len(target) * 4
         candidates = []
@@ -452,6 +459,11 @@ class BulkAction(BaseModel):
 
 @router.post("/pins/bulk")
 def bulk_action(body: BulkAction):
+    # An omitted or empty `ids` used to mean "every pin", so one request could
+    # delete the whole library. Callers must now name the pins.
+    if not body.ids:
+        raise HTTPException(status_code=400,
+                            detail="`ids` must be a non-empty list of pin ids")
     token = settings.pinterest_access_token or None
     with dbmod.get_session_factory()() as db:
         result = pin_actions.bulk_action(db, body.action, body.ids, token=token)

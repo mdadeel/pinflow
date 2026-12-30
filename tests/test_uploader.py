@@ -141,6 +141,29 @@ def test_missing_id_treated_as_api_failure(db, happy_pt, monkeypatch):
         pin = s.get(Pin, pid)
         assert publish_pin(s, pin) is False
         assert pin.retry_count == 1
-        assert pin.status == "scheduled"
+        # a 2xx may mean the pin exists: park it as failed so run_due
+        # does not post it a second time
+        assert pin.status == "failed"
         assert pin.pin_id_str is None and pin.pin_url is None
-        assert "no id" in pin.error_message.lower()
+        assert "no pin id" in pin.error_message.lower()
+
+
+def test_ambiguous_create_failure_is_not_rescheduled(db, happy_pt, monkeypatch):
+    """5xx/timeouts after the request was sent must not lead to a re-post."""
+    from pinterest_automation.api.pinterest import PinCreateOutcomeUnknown
+    from pinterest_automation.database.models import Pin
+    from pinterest_automation.processors import uploader
+    from pinterest_automation.processors.uploader import publish_pin
+    from pinterest_automation.services.scheduler import due_pins
+
+    def boom(*a, **k):
+        raise PinCreateOutcomeUnknown("Pinterest may have created this pin (HTTP 503)")
+
+    monkeypatch.setattr(uploader, "create_pin", boom)
+    pid = _scheduled_pin(db, happy_pt[0])
+    with db() as s:
+        pin = s.get(Pin, pid)
+        assert publish_pin(s, pin) is False
+        assert pin.status == "failed"
+        assert "may have created" in pin.error_message
+        assert due_pins(s) == []

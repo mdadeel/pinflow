@@ -18,6 +18,13 @@ class PinterestError(RuntimeError):
     pass
 
 
+class PinCreateOutcomeUnknown(PinterestError):
+    """create_pin failed in a way where Pinterest may still have created the pin.
+
+    Callers must not retry automatically: that could post a duplicate.
+    """
+
+
 def _token(token: str | None) -> str:
     tok = token or settings.pinterest_access_token
     if not tok:
@@ -68,8 +75,23 @@ def create_pin(board_id: str, title: str, description: str, image_path: Path,
     }
     if link:
         payload["link"] = link
-    # non-2xx raises PinterestError via _call wrapping HTTPStatusError
-    r = _call("POST", f"{BASE}/pins", tok, json=payload)
+    # non-2xx raises PinterestError via _call wrapping HTTPStatusError.
+    # POST /v5/pins is not idempotent: retry only where nothing can have been
+    # created (429, connection never established), never on 5xx or timeouts.
+    unknown = ("Pinterest may have created this pin ({why}); not retrying "
+               "automatically to avoid a duplicate. Check the board, then retry manually.")
+    try:
+        r = _call("POST", f"{BASE}/pins", tok, json=payload, idempotent=False)
+    except httpx.HTTPError as e:
+        # transport error after the request may have been sent (read timeout,
+        # dropped connection); connect failures arrive as HTTPTooManyRetries
+        raise PinCreateOutcomeUnknown(unknown.format(why=type(e).__name__)) from e
+    except PinterestError as e:
+        cause = e.__cause__
+        if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code >= 500:
+            raise PinCreateOutcomeUnknown(
+                unknown.format(why=f"HTTP {cause.response.status_code}")) from e
+        raise
     log.info("created pin on board %s", board_id)
     return r.json()
 

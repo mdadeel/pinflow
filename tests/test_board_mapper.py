@@ -1,5 +1,3 @@
-import pytest
-
 BOARDS = [
     {"id": "1", "name": "Anime Board"},
     {"id": "2", "name": "Nature Photos"},

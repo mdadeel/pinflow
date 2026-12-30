@@ -26,7 +26,7 @@ def _published_pin(db, **kw):
 def test_sync_upserts_and_computes_ctr(db, monkeypatch):
     from pinterest_automation.database.models import AnalyticsRow
     from pinterest_automation.services import analytics_service as svc
-    pid = _published_pin(db)
+    _published_pin(db)
     fetched = []
 
     def fake_metrics(pin_id, start, end, token=None):
