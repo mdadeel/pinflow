@@ -1,10 +1,11 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useSyncExternalStore } from "react"
 import Link from "next/link"
 import { usePathname } from "next/navigation"
 import { ThemeToggle } from "@/components/theme-toggle"
-import { SearchBar } from "@/components/search-bar"
+// A SearchBar (`@/components/search-bar`) was referenced here by b3e0c02 but
+// never committed, which broke `next build`. It is left out until it exists.
 
 const SECTION_LINKS = [
   { href: "/dashboard", label: "Dashboard" },
@@ -21,22 +22,21 @@ const isSectionPath = (pathname: string | null) =>
   pathname?.startsWith("/dashboard") && pathname !== "/dashboard" ||
   (!!pathname && SECTION_LINKS.some((l) => pathname === l.href))
 
+function subscribeToStorage(onChange: () => void) {
+  window.addEventListener("storage", onChange)
+  return () => window.removeEventListener("storage", onChange)
+}
+
+function readInitial(): string {
+  const name = localStorage.getItem("user_name")?.trim()
+  return name ? name.charAt(0).toUpperCase() : "U"
+}
+
 function UserAvatar() {
   const pathname = usePathname()
-  const [initial, setInitial] = useState("U")
-
-  useEffect(() => {
-    const name = localStorage.getItem("user_name")
-    if (name?.trim()) setInitial(name.trim().charAt(0).toUpperCase())
-
-    const handleStorage = () => {
-      const updated = localStorage.getItem("user_name")
-      if (updated?.trim()) setInitial(updated.trim().charAt(0).toUpperCase())
-      else setInitial("U")
-    }
-    window.addEventListener("storage", handleStorage)
-    return () => window.removeEventListener("storage", handleStorage)
-  }, [])
+  // useSyncExternalStore instead of setState in an effect (react-hooks lint);
+  // "U" on the server, the stored initial after hydration and on changes.
+  const initial = useSyncExternalStore(subscribeToStorage, readInitial, () => "U")
 
   return (
     <Link
@@ -90,7 +90,6 @@ export function Nav() {
         </ul>
 
         <div className="flex items-center gap-2">
-          {pathname !== "/" && <SearchBar />}
           {pathname === "/" && (
             <Link
               href="/dashboard"
