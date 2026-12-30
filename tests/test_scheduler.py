@@ -128,7 +128,6 @@ def test_run_due_publishes_with_shared_boards(db, monkeypatch, tmp_path):
 
 
 def test_run_due_backoff_and_cap(db, monkeypatch):
-    from pinterest_automation.config.settings import Settings
     from pinterest_automation.database.models import Pin
     from pinterest_automation.services.scheduler import MAX_RETRIES, run_due
     ids = _ready_pins(db, 2)
@@ -138,7 +137,6 @@ def test_run_due_backoff_and_cap(db, monkeypatch):
     import pinterest_automation.services.scheduler as sched_mod
     monkeypatch.setattr(sched_mod, "publish_pin", lambda *a, **k: False)
     monkeypatch.setattr(sched_mod, "get_boards", lambda token=None: [])
-    cfg = Settings(_env_file=None, post_hours=[0], posts_per_day=5)
 
     with db() as s:
         low = s.get(Pin, ids[0])           # retry_count 0 -> backoff

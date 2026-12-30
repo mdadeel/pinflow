@@ -328,7 +328,7 @@ def find_duplicates(pin_id: int):
         if not target:
             return []
         others = db.query(Pin).filter(Pin.id != pin_id,
-                                      Pin.image_hash != None,
+                                      Pin.image_hash.isnot(None),
                                       Pin.image_hash != "").all()
         max_bits = len(target) * 4
         candidates = []
