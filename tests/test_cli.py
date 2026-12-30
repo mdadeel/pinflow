@@ -3,6 +3,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from pinterest_automation import main as _main
+
+# These tests exercise the real scan step (raw-image ingest + watch-folder
+# scan). Its code is not committed in this build (see main.FeatureUnavailable),
+# so they are skipped until it is; tests/test_cli_unavailable.py covers the
+# behaviour without it.
+needs_scan = pytest.mark.skipif(not _main.scan_available(),
+                                reason="scan is not available in this build")
+
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
@@ -18,6 +27,7 @@ def _fake_meta():
                            tags=["t"] * 16, board="Anime Board", category="Anime")
 
 
+@needs_scan
 def test_run_once_end_to_end(db, monkeypatch, tmp_path):
     from pinterest_automation.database.db import utcnow
     from pinterest_automation.database.models import Pin
@@ -61,6 +71,7 @@ def test_run_once_end_to_end(db, monkeypatch, tmp_path):
         assert fresh.scheduled_time is not None
 
 
+@needs_scan
 def test_scan_creates_missing_watch_dir(db, monkeypatch, tmp_path):
     from pinterest_automation import main
     folder = tmp_path / "watch"          # does NOT exist yet

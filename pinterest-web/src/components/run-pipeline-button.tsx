@@ -3,7 +3,7 @@
 import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
-import { runPipeline } from "@/lib/api"
+import { ApiError, runPipeline } from "@/lib/api"
 
 export function RunPipelineButton() {
   const [busy, setBusy] = useState(false)
@@ -19,8 +19,12 @@ export function RunPipelineButton() {
           `published ${r.published} · failed ${r.failed}`,
       )
       setTimeout(() => window.location.reload(), 800)
-    } catch {
-      setMsg("failed to run pipeline")
+    } catch (err) {
+      setMsg(
+        err instanceof ApiError && err.status === 501
+          ? "pipeline run is not available in this build"
+          : "failed to run pipeline",
+      )
     } finally {
       setBusy(false)
     }

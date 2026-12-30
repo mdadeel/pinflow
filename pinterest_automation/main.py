@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import fcntl
+import importlib
 import logging
 import os
 import sys
@@ -21,8 +22,63 @@ from pinterest_automation.services.scheduler import assign_schedule_times, run_d
 log = logging.getLogger(__name__)
 
 
+# Exit code for a command whose code is not committed in this build.
+EXIT_UNAVAILABLE = 3
+
+
 class LockBusy(Exception):
     """Raised when another process already holds the publish lock."""
+
+
+class FeatureUnavailable(RuntimeError):
+    """A command needs a module or setting that is not in this repository.
+
+    Commit b3e0c02 wired main.py to modules (processors.csv_pipeline,
+    services.gemini_sidecar, exporters.csv_export_service,
+    services.retry_service, image_watcher.ingest_raw_images) and settings
+    (raw_images_dir, gemini_web2api_model) that were never committed. Instead
+    of crashing with ImportError/AttributeError, the affected commands raise
+    this with a clear message, and everything else keeps working.
+    """
+
+
+def _require(module: str, attr: str, feature: str):
+    """Import ``module.attr`` or raise FeatureUnavailable naming the feature."""
+    try:
+        mod = importlib.import_module(module)
+    except ModuleNotFoundError as e:
+        # Only treat the *named* module (or a parent package) as missing; a
+        # missing third-party import inside a present module is a real bug.
+        if e.name and (module == e.name or module.startswith(e.name + ".")):
+            raise FeatureUnavailable(
+                f"{feature} is not available in this build: module {module} "
+                "is not in the repository") from e
+        raise
+    try:
+        return getattr(mod, attr)
+    except AttributeError as e:
+        raise FeatureUnavailable(
+            f"{feature} is not available in this build: {module}.{attr} "
+            "is not in the repository") from e
+
+
+def _require_setting(name: str, feature: str):
+    if not hasattr(settings, name):
+        raise FeatureUnavailable(
+            f"{feature} is not available in this build: setting {name!r} "
+            "is not defined in config/settings.py")
+    return getattr(settings, name)
+
+
+def scan_available() -> bool:
+    """True when the code `scan` depends on is present in this build."""
+    try:
+        _require("pinterest_automation.processors.image_watcher",
+                 "ingest_raw_images", "scan")
+        _require_setting("raw_images_dir", "scan")
+    except FeatureUnavailable:
+        return False
+    return True
 
 
 @contextlib.contextmanager
@@ -42,8 +98,9 @@ def _publish_lock():
 
 
 def cmd_scan() -> None:
-    from pinterest_automation.processors.image_watcher import ingest_raw_images
-    raw_dir = Path(settings.raw_images_dir)
+    ingest_raw_images = _require("pinterest_automation.processors.image_watcher",
+                                 "ingest_raw_images", "scan")
+    raw_dir = Path(_require_setting("raw_images_dir", "scan"))
     watch = Path(settings.watch_dir)
     if raw_dir.exists() and raw_dir.is_dir():
         ingested = ingest_raw_images(raw_dir, watch)
@@ -93,9 +150,21 @@ def cmd_publish_now(pin_id: int) -> int:
     return 0 if ok else 1
 
 
-def run_pipeline_once() -> dict:
-    """Run one full cycle: scan -> analyze -> schedule -> publish due pins."""
-    cmd_scan()
+def run_pipeline_once(require_scan: bool = True) -> dict:
+    """Run one full cycle: scan -> analyze -> schedule -> publish due pins.
+
+    If the scan step is not available in this build, raise FeatureUnavailable
+    (the default, used by the API), or with ``require_scan=False`` skip the
+    scan with a warning and process the pins already in the database.
+    """
+    scan = "ok"
+    try:
+        cmd_scan()
+    except FeatureUnavailable as e:
+        if require_scan:
+            raise
+        log.warning("%s; skipping the scan step", e)
+        scan = "unavailable"
     db = dbmod.get_session_factory()()
     analyzed = analyze_pending(db)
     ids = _ready_ids(db, None)
@@ -108,12 +177,12 @@ def run_pipeline_once() -> dict:
     except LockBusy:
         locked = True
         log.warning("run skipped: another run is publishing")
-    return {"analyzed": analyzed, "scheduled": scheduled,
+    return {"scan": scan, "analyzed": analyzed, "scheduled": scheduled,
             "published": pub, "failed": failed, "locked": locked}
 
 
 def cmd_run_once() -> int:
-    r = run_pipeline_once()
+    r = run_pipeline_once(require_scan=False)
     log.info(
         "analyzed %s, scheduled %s, published %s, failed %s",
         r["analyzed"],
@@ -127,7 +196,10 @@ def cmd_run_once() -> int:
 def build_pipeline_scheduler() -> BackgroundScheduler:
     sched = BackgroundScheduler()
 
-    sched.add_job(cmd_scan, "interval", minutes=5, id="scan")
+    if scan_available():
+        sched.add_job(cmd_scan, "interval", minutes=5, id="scan")
+    else:
+        log.warning("scan job not scheduled: scan is not available in this build")
 
     def cycle() -> None:
         # The configured, working automation path is the CSV pipeline
@@ -199,25 +271,35 @@ def cmd_report(kind: str) -> int:
 
 def cmd_serve() -> None:
     import uvicorn
-    from pinterest_automation.services.gemini_sidecar import gemini_sidecar
+
+    try:
+        gemini_sidecar = _require("pinterest_automation.services.gemini_sidecar",
+                                  "gemini_sidecar", "Gemini sidecar")
+    except FeatureUnavailable as e:
+        log.info("%s; starting the server without it", e)
+        gemini_sidecar = None
 
     sched = build_pipeline_scheduler()
     sched.start()
-    gemini_sidecar.start()
+    if gemini_sidecar is not None:
+        gemini_sidecar.start()
     host = os.environ.get("HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "8000"))
     try:
         uvicorn.run("pinterest_automation.dashboard.app:app", host=host, port=port)
     finally:
-        gemini_sidecar.stop()
+        if gemini_sidecar is not None:
+            gemini_sidecar.stop()
         sched.shutdown()
 
 
 def cmd_web2api() -> None:
-    from pinterest_automation.services.gemini_sidecar import gemini_sidecar
+    gemini_sidecar = _require("pinterest_automation.services.gemini_sidecar",
+                              "gemini_sidecar", "web2api")
+    model = _require_setting("gemini_web2api_model", "web2api")
     log.info("Starting Gemini-Web2API sidecar...")
     gemini_sidecar.start()
-    log.info("Running at %s (model: %s). Press Ctrl+C to stop.", gemini_sidecar.base_url, settings.gemini_web2api_model)
+    log.info("Running at %s (model: %s). Press Ctrl+C to stop.", gemini_sidecar.base_url, model)
     try:
         while True:
             time.sleep(1)
@@ -227,13 +309,15 @@ def cmd_web2api() -> None:
 
 
 def cmd_process_csv() -> None:
-    from pinterest_automation.processors.csv_pipeline import csv_pipeline
+    csv_pipeline = _require("pinterest_automation.processors.csv_pipeline",
+                            "csv_pipeline", "process-csv")
     res = csv_pipeline.run_all()
     log.info("CSV Pipeline finished: %s", res)
 
 
 def cmd_export_csv() -> int:
-    from pinterest_automation.exporters.csv_export_service import csv_export_service
+    csv_export_service = _require("pinterest_automation.exporters.csv_export_service",
+                                  "csv_export_service", "export-csv")
     db = dbmod.get_session_factory()()
     try:
         path, rec, ids = csv_export_service.export_pins(db)
@@ -245,7 +329,8 @@ def cmd_export_csv() -> int:
 
 
 def cmd_retry_failed() -> None:
-    from pinterest_automation.services.retry_service import retry_service
+    retry_service = _require("pinterest_automation.services.retry_service",
+                             "retry_service", "retry-failed")
     db = dbmod.get_session_factory()()
     res = retry_service.retry_all_failed(db)
     log.info("Retried %d failed pins", len(res))
@@ -275,6 +360,14 @@ def run(argv: list[str] | None = None) -> int:
     sub.add_parser("retry-failed")
 
     args = ap.parse_args(argv)
+    try:
+        return _dispatch(args)
+    except FeatureUnavailable as e:
+        log.error("%s", e)
+        return EXIT_UNAVAILABLE
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "scan":
         cmd_scan()
         return 0
