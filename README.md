@@ -1,10 +1,21 @@
 # PinFlow — Pinterest Automation Platform
 
-**Automate your Pinterest workflow with AI-powered pin generation, scheduling, and CSV bulk upload.**
+**Automate your Pinterest workflow with AI-generated pin metadata, scheduling and publishing through the official Pinterest v5 API.**
+
+```
+watch folder / web upload ──► SQLite (pins) ──► analyzer (LLM vision → title, description, tags, board)
+                                                   │
+                         web UI (Next.js) ◄── FastAPI /api + /ws ──► scheduler ──► Pinterest v5 API
+```
+
+> **Build status:** some commands reference modules that are not in this repository
+> (see [Not available in this build](#not-available-in-this-build)). `scan`, `web2api`,
+> `process-csv`, `export-csv`, `retry-failed` and `POST /api/pipeline/run` report
+> "not available in this build" instead of running.
 
 ---
 
-## � quick-start
+## Quick start
 
 ```bash
 # 1. Create and activate a virtual environment
@@ -20,67 +31,67 @@ cp .env.example .env
 # - PINTEREST_ACCESS_TOKEN: required for publishing to Pinterest
 # - PINTEREST_BOARD_ID: fallback board ID
 
-# 4. Start the backend server
+# 4. Start the backend server (binds to 127.0.0.1:8000 by default)
 ./venv/bin/python -m pinterest_automation.main serve
 
 # 5. Start the frontend (separate terminal)
 cd pinterest-web
-npm install        # first time only
+npm ci             # first time only
 npm run dev        # http://localhost:3000
 ```
 
 ---
 
-## � Environment Variables (`.env`)
+## Environment Variables (`.env`)
+
+Defaults below are the ones in `pinterest_automation/config/settings.py`.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `OPENROUTER_API_KEY` | **yes** | — | API key for AI vision metadata generation via OpenRouter |
-| `PINTEREST_ACCESS_TOKEN` | **yes** | — | Pinterest user access token (scopes: `boards:read`, `pins:read`, `pins:write`, `user_accounts:read`) |
-| `PINTEREST_BOARD_ID` | no | `` | Fallback board ID when AI category mapping doesn't match |
+| `OPENROUTER_API_KEY` | yes, unless `LLM_API_KEY` or `LLM_PROVIDERS` is set | — | API key for AI vision metadata generation via OpenRouter |
+| `PINTEREST_ACCESS_TOKEN` | **yes** (to publish) | — | Pinterest user access token (scopes: `boards:read`, `pins:read`, `pins:write`, `user_accounts:read`) |
+| `PINTEREST_BOARD_ID` | no | — | Fallback board ID when AI category mapping doesn't match |
 | `OPENROUTER_MODEL` | no | `google/gemini-2.5-flash` | Vision model used for metadata generation |
-| `ANALYSIS_WORKERS` | no | `2` | Number of concurrent LLM calls during analysis |
-| `AI_CALL_DELAY_SECONDS` | no | `1.0` | Delay between individual LLM calls (rate-limit protection) |
-| `POSTS_PER_DAY` | no | `50` | Maximum pins scheduled per day |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` / `LLM_PROTOCOL` | no | OpenRouter URL / — / — / `openai` | Single custom OpenAI-chat or Anthropic-messages endpoint |
+| `LLM_PROVIDERS` | no | — | JSON list of providers for automatic failover (see `.env.example`) |
+| `ANALYSIS_WORKERS` | no | `3` | Number of concurrent LLM calls during analysis |
+| `BATCH_SIZE` | no | `25` | Pins analyzed per batch |
+| `POSTS_PER_DAY` | no | `5` | Maximum pins posted per UTC day (scheduled + already published) |
 | `POST_HOURS` | no | `8,11,14,17,20` | UTC hours used as posting slots |
-| `BATCH_SIZE` | no | `25` | Pins analyzed per AI call batch |
-| `WATCH_DIR` | no | `./images` | Folder watched for new images |
+| `WATCH_DIR` | no | `images` | Folder scanned for new images |
+| `IMAGES_DIR` | no | `pinterest_automation/storage/images` | Where web uploads are stored |
+| `DB_URL` | no | `sqlite:///pinterest_automation/data.db` | SQLAlchemy database URL |
 | `BOARD_OVERRIDES` | no | `{}` | JSON map of AI category → Pinterest board ID, e.g. `{"Lofi":"1234567890"}` |
+| `HOST` / `PORT` | no | `127.0.0.1` / `8000` | Address `serve` binds to. Use `0.0.0.0` only behind a firewall and with `API_KEY` set |
+| `API_KEY` | no (recommended) | — | When set, every `/api/*` request needs an `X-API-Key` header (401 otherwise) |
+| `ALLOWED_ORIGINS` | no | `http://localhost:3000` | Comma-separated CORS origins |
+| `WS_SECRET` | no | — | Token required on `/ws` when set (the web UI does not send it yet) |
+| `NEXT_PUBLIC_API_URL` / `NEXT_PUBLIC_API_KEY` | no | `http://localhost:8000` / — | Frontend settings. `NEXT_PUBLIC_*` values are inlined into the browser bundle, so the key is readable by anyone who can load the UI: use it only as a local, single-user shared token |
 
-### ⚠️ Important: web2api (Gemini Local Sidecar)
+### Not available in this build
 
-The system can operate using only the **Gemini Web2API sidecar** running locally at `http://127.0.0.1:8081`. This sidecar proxies Gemini Vision requests and has no personal API token — it's a local development tool.
+Commit `b3e0c02` made `main.py` depend on modules and settings that were never committed
+(`processors.csv_pipeline`, `services.gemini_sidecar`, `exporters.csv_export_service`,
+`services.retry_service`, `image_watcher.ingest_raw_images`, and the `RAW_IMAGES_DIR` /
+`GEMINI_WEB2API_MODEL` settings). Until they are committed or the commands are removed:
 
-**To use Web2API only (no OpenRouter key needed):**
+| Command / endpoint | Behaviour |
+|---|---|
+| `scan`, `web2api`, `process-csv`, `export-csv`, `retry-failed` | log "not available in this build" and exit with code 3 |
+| `run-once` | skips the scan step with a warning, then analyzes, schedules and publishes pins already in the database |
+| `daemon` | runs without the 5-minute scan job (nightly report only) |
+| `serve` | starts without the Gemini sidecar |
+| `POST /api/pipeline/run` | responds `501` before doing any work |
 
-1. Ensure the Gemini Web2API sidecar is running:
-   ```bash
-   # Start the sidecar (runs at http://127.0.0.1:8081)
-   ./venv/bin/python -m pinterest_automation.services.gemini_sidecar
-   ```
-
-2. Update `.env` to use only the Web2API provider:
-   ```env
-   LLM_PROVIDERS=[{"name":"gemini-web2api-local","protocol":"openai","base_url":"http://127.0.0.1:8081/v1/chat/completions","api_key":"sk-gemini-web2api","model":"gemini-3.6-flash","protocol":"openai"}]
-   ANALYSIS_WORKERS=1
-   AI_CALL_DELAY_SECONDS=1.0
-   ```
-   
-   **Note:** The Gemini API has request quotas. If you see `HTTP 429 Too Many Requests`, you must either:
-   - Add credits to Google AI Studio (https://aistudio.google.com/)
-   - Add OpenRouter API key back to `.env`
-   - Wait for quota reset
-
-3. Run the pipeline:
-   ```bash
-   ./venv/bin/python -m pinterest_automation.main analyze
-   ```
+Images uploaded through the web UI (`POST /api/uploads`) are still ingested normally.
+The web navigation also links to `/exports`, `/settings`, `/errors`, `/gallery` and `/profile`,
+which have no pages in this repository yet (they show a 404).
 
 > ⚠️ **Do not commit `.env` or `mini.md`** — these contain API keys and are listed in `.gitignore`. The `mini.md` file holds personal API keys and must never be committed or shared.
 
 ---
 
-## � Pinterest API Token
+## Pinterest API Token
 
 1. Create/choose an app at the [Pinterest developer console](https://developers.pinterest.com/).
 2. Generate a user token with scopes: `boards:read`, `pins:read`, `pins:write`, `user_accounts:read`.
@@ -89,13 +100,13 @@ The system can operate using only the **Gemini Web2API sidecar** running locally
 
 ---
 
-## � Usage
+## Usage
 
 ```bash
-# Scan folder for new images and register in database
+# Scan folder for new images and register in database (not available in this build)
 ./venv/bin/python -m pinterest_automation.main scan
 
-# Generate AI metadata via OpenRouter (or Web2API)
+# Generate AI metadata via OpenRouter (or another configured provider)
 ./venv/bin/python -m pinterest_automation.main analyze [--limit N]
 
 # Assign scheduling slots (pins must be status `ready`)
@@ -104,13 +115,13 @@ The system can operate using only the **Gemini Web2API sidecar** running locally
 # Publish one pin immediately
 ./venv/bin/python -m pinterest_automation.main publish-now --id 42
 
-# Run one full cycle: scan + analyze + schedule + publish due
+# Run one full cycle: scan + analyze + schedule + publish due (scan is skipped in this build)
 ./venv/bin/python -m pinterest_automation.main run-once
 
 # Long-running scheduler loop (daemon mode)
 ./venv/bin/python -m pinterest_automation.main daemon
 
-# Serve analytics dashboard on :8000
+# Serve the API, WebSocket and server-rendered dashboard on 127.0.0.1:8000
 ./venv/bin/python -m pinterest_automation.main serve
 
 # Sync analytics for published pins
@@ -122,7 +133,7 @@ The system can operate using only the **Gemini Web2API sidecar** running locally
 
 ---
 
-## � Pipeline States
+## Pipeline States
 
 ```
 pending ────► ready ────► scheduled ────► published
@@ -132,10 +143,12 @@ pending ────► ready ────► scheduled ────► publishe
 
 - Schedules live in SQLite, so runs are restart-safe.
 - Failed publishes back off and retry up to `MAX_RETRIES` before the pin becomes permanently failed.
+- A publish that may have reached Pinterest (5xx, timeout, or a success response without a pin id) is marked `failed` instead of retried, so it cannot create a duplicate. Check the board, then use **Retry** in the UI.
+- **Retry** keeps a pin's metadata if the attempt fails; **Reset** is the explicit wipe.
 
 ---
 
-## � Frontend (pinterest-web)
+## Frontend (pinterest-web)
 
 A Next.js 16 SPA providing:
 - Drag-drop upload with SHA-256 duplicate detection
@@ -160,11 +173,11 @@ The frontend expects the API at `NEXT_PUBLIC_API_URL` (default `http://localhost
 
 ---
 
-## � AI Provider Configuration
+## AI Provider Configuration
 
-The metadata generator (`analyzer`) calls an LLM. Default is OpenRouter (`OPENROUTER_API_KEY`). To use only the local Web2API sidecar, set `LLM_PROVIDERS` in `.env` as shown above.
+The metadata generator (`analyzer`) calls an LLM. Default is OpenRouter (`OPENROUTER_API_KEY`).
 
-Other providers from `mini.md` can be configured via:
+Other OpenAI-chat or Anthropic-messages compatible providers can be configured via:
 - `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_PROTOCOL`
 - `LLM_PROTOCOL` is `openai` (chat/completions) or `anthropic` (messages)
 
@@ -172,31 +185,31 @@ See `.env.example` for the full schema.
 
 ---
 
-## � Development & Commands
+## Development & Commands
 
 ```bash
-# Frontend tests & build
-cd pinterest-web && npm run test && npm run build
+# Frontend lint, tests & build
+cd pinterest-web && npm ci && npm run lint && npm test && npm run build
 
-# Backend pytest
-./venv/bin/python -m pytest tests/ -v
-
-# Lint
+# Backend tests and lint (ruff is in the dev extra)
+./venv/bin/python -m pytest
 ./venv/bin/python -m ruff check .
 ```
 
+CI (`.github/workflows/ci.yml`) runs the same checks on every push and pull request.
+
 ---
 
-## � Limitations
+## Limitations
 
 - Alt text is stored locally only — Pinterest v5 create-pin has no `alt_text` field.
 - `post_hours` are UTC.
 - Single Pinterest account per instance.
 - Analytics window = since each pin's publish date.
-- Duplicate detection is via stored SHA-256 `image_hash` (Hamming distance). True perceptual near-duplicate detection would require pHash and is out of scope.
+- Duplicate detection compares stored SHA-256 `image_hash` values, so it only finds byte-identical files. Perceptual near-duplicate detection would need a pHash and is out of scope.
 
 ---
 
-## � License
+## License
 
 MIT License. See `LICENSE` for details.
